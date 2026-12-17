@@ -10,7 +10,6 @@ import random
 
 _EMPTY = "None"
 _PRECOMPUTED_K = 20
-_TRANS_THRESHOLD = 0.70
 
 
 class Gallery:
@@ -51,8 +50,6 @@ class RecommenderSystem:
         self._knn = []
         self._prompts = {}
         self._prompt_idxs = []
-        self._has_prompt = []
-        self._trans_adj = {}
         self._ready = False
 
     def preprocess(self):
@@ -83,22 +80,22 @@ class RecommenderSystem:
             self._id_to_idx[vec_id] = idx
             self._unit_vectors.append(tuple(x * inv for x in emb))
 
-        n = len(self._unit_vectors)
-        self._has_prompt = [vec_id in self._prompts for vec_id in self._ids]
-        self._prompt_idxs = [i for i, flag in enumerate(self._has_prompt) if flag]
+        self._prompt_idxs = [
+            self._id_to_idx[stem]
+            for stem in self._prompts
+            if stem in self._id_to_idx
+        ]
 
+        n = len(self._unit_vectors)
         if n == 0:
             self._centroids = []
             self._buckets = []
             self._knn = []
-            self._trans_adj = {}
             self._ready = True
             return
 
         unit_vecs = self._unit_vectors
-        has_prompt = self._has_prompt
         knn_k = min(_PRECOMPUTED_K, n - 1)
-        trans_edges = defaultdict(dict)
 
         if n <= 256:
             self._centroids = [unit_vecs[0]]
@@ -106,18 +103,8 @@ class RecommenderSystem:
             self._knn = []
             for i in range(n):
                 qv = unit_vecs[i]
-                scored = []
-                for j in range(n):
-                    if j == i:
-                        continue
-                    sim = sum(map(mul, qv, unit_vecs[j]))
-                    scored.append((sim, j))
-                    if has_prompt[i] and has_prompt[j] and sim >= _TRANS_THRESHOLD:
-                        w = max(0.0, 1.0 - sim)
-                        trans_edges[i][j] = w
-                        trans_edges[j][i] = w
+                scored = [(sum(map(mul, qv, unit_vecs[j])), j) for j in range(n) if j != i]
                 self._knn.append(heapq.nlargest(knn_k, scored))
-            self._trans_adj = {u: [(w, v) for v, w in nbrs.items()] for u, nbrs in trans_edges.items()}
             self._ready = True
             return
 
@@ -172,21 +159,10 @@ class RecommenderSystem:
             candidates = [idx for c_idx in top_clusters_by_img[i] for idx in buckets[c_idx]]
             if len(candidates) <= knn_k:
                 candidates = range(n)
-            scored = []
-            i_prompt = has_prompt[i]
-            for j in candidates:
-                if j == i:
-                    continue
-                sim = sum(map(mul, qv, unit_vecs[j]))
-                scored.append((sim, j))
-                if i_prompt and has_prompt[j] and sim >= _TRANS_THRESHOLD:
-                    w = max(0.0, 1.0 - sim)
-                    trans_edges[i][j] = w
-                    trans_edges[j][i] = w
+            scored = [(sum(map(mul, qv, unit_vecs[j])), j) for j in candidates if j != i]
             knn.append(heapq.nlargest(knn_k, scored))
 
         self._knn = knn
-        self._trans_adj = {u: [(w, v) for v, w in nbrs.items()] for u, nbrs in trans_edges.items()}
         self._ready = True
 
     @staticmethod
@@ -257,7 +233,7 @@ class RecommenderSystem:
                 return self._prompts.get(stem)
         return None
 
-    def _dijkstra(self, start: int, goal: int, adj: dict, extra_start: list, extra_goal_map: dict) -> list:
+    def _dijkstra(self, start: int, goal: int, adj: dict) -> list:
         dist = {start: 0.0}
         parent = {}
         heap = [(0.0, start)]
@@ -271,26 +247,15 @@ class RecommenderSystem:
                 return path
             if cost > dist.get(curr, float("inf")):
                 continue
-            neighbors = extra_start if curr == start else adj.get(curr, ())
-            for weight, nxt in neighbors:
-                if curr == start and nxt == goal:
-                    continue
+            for weight, nxt in adj.get(curr, ()):
                 new_cost = cost + weight
                 if new_cost < dist.get(nxt, float("inf")):
                     dist[nxt] = new_cost
                     parent[nxt] = curr
                     heapq.heappush(heap, (new_cost, nxt))
-            if curr != start:
-                w_goal = extra_goal_map.get(curr)
-                if w_goal is not None:
-                    new_cost = cost + w_goal
-                    if new_cost < dist.get(goal, float("inf")):
-                        dist[goal] = new_cost
-                        parent[goal] = curr
-                        heapq.heappush(heap, (new_cost, goal))
         return []
 
-    def _build_local_graph(self, nodes: list, idx1: int, idx2: int, threshold: float) -> dict:
+    def _build_transition_graph(self, nodes: list, idx1: int, idx2: int, threshold: float) -> dict:
         unit_vecs = self._unit_vectors
         adj = defaultdict(list)
         m = len(nodes)
@@ -333,8 +298,8 @@ class RecommenderSystem:
         v1 = unit_vecs[idx1]
         v2 = unit_vecs[idx2]
 
-        extra_start = []
-        extra_goal_map = {}
+        by_s1 = []
+        by_s2 = []
         by_sum = []
         for c in self._prompt_idxs:
             if c == idx1 or c == idx2:
@@ -342,19 +307,29 @@ class RecommenderSystem:
             vc = unit_vecs[c]
             s1 = sum(map(mul, v1, vc))
             s2 = sum(map(mul, v2, vc))
-            if s1 >= _TRANS_THRESHOLD:
-                extra_start.append((max(0.0, 1.0 - s1), c))
-            if s2 >= _TRANS_THRESHOLD:
-                extra_goal_map[c] = max(0.0, 1.0 - s2)
+            by_s1.append((s1, c))
+            by_s2.append((s2, c))
             by_sum.append((s1 + s2, c))
 
-        path = self._dijkstra(idx1, idx2, self._trans_adj, extra_start, extra_goal_map)
+        if not by_sum:
+            return [p1, p2]
 
-        if not path and by_sum:
-            top_cands = [c for _s, c in heapq.nlargest(160, by_sum)]
-            nodes = [idx1, idx2] + top_cands
-            local_adj = self._build_local_graph(nodes, idx1, idx2, 0.65)
-            path = self._dijkstra(idx1, idx2, local_adj, local_adj.get(idx1, ()), {})
+        selected = set()
+        for _s, c in heapq.nlargest(80, by_s1):
+            selected.add(c)
+        for _s, c in heapq.nlargest(80, by_s2):
+            selected.add(c)
+        for _s, c in heapq.nlargest(80, by_sum):
+            selected.add(c)
+
+        nodes = [idx1, idx2] + list(selected)
+
+        path = []
+        for threshold in (0.70, 0.65):
+            adj = self._build_transition_graph(nodes, idx1, idx2, threshold)
+            path = self._dijkstra(idx1, idx2, adj)
+            if path:
+                break
 
         if not path:
             return [p1, p2]
