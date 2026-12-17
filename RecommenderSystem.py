@@ -6,20 +6,10 @@ import math
 from operator import mul
 import os
 import random
-import re
 
 
 _EMPTY = "None"
 _PRECOMPUTED_K = 20
-_WORD_RE = re.compile(r"\b[a-z]+\b")
-_STOP_WORDS = {
-    "the", "a", "an", "and", "or", "but", "in", "on", "at", "to", "for", "of",
-    "by", "with", "is", "are", "was", "were", "be", "been", "being", "have",
-    "has", "had", "do", "does", "did", "will", "would", "should", "could",
-    "may", "might", "must", "can", "that", "this", "it", "as", "from", "up",
-    "about", "out", "if", "so", "than", "no", "not", "only", "own", "such",
-    "too", "very", "just",
-}
 
 
 class Gallery:
@@ -59,12 +49,8 @@ class RecommenderSystem:
         self._buckets = []
         self._knn = []
         self._prompts = {}
-        self._word_to_idxs = {}
+        self._prompt_idxs = []
         self._ready = False
-
-    @staticmethod
-    def _extract_words(prompt: str) -> set:
-        return {w for w in _WORD_RE.findall(prompt.lower()) if w not in _STOP_WORDS}
 
     def preprocess(self):
         self._prompts = {}
@@ -94,13 +80,11 @@ class RecommenderSystem:
             self._id_to_idx[vec_id] = idx
             self._unit_vectors.append(tuple(x * inv for x in emb))
 
-        word_index = defaultdict(list)
-        for stem, prompt in self._prompts.items():
-            idx = self._id_to_idx.get(stem)
-            if idx is not None:
-                for word in self._extract_words(prompt):
-                    word_index[word].append(idx)
-        self._word_to_idxs = dict(word_index)
+        self._prompt_idxs = [
+            self._id_to_idx[stem]
+            for stem in self._prompts
+            if stem in self._id_to_idx
+        ]
 
         n = len(self._unit_vectors)
         if n == 0:
@@ -271,6 +255,24 @@ class RecommenderSystem:
                     heapq.heappush(heap, (new_cost, nxt))
         return []
 
+    def _build_transition_graph(self, nodes: list, idx1: int, idx2: int, threshold: float) -> dict:
+        unit_vecs = self._unit_vectors
+        adj = defaultdict(list)
+        m = len(nodes)
+        for i in range(m):
+            u = nodes[i]
+            vu = unit_vecs[u]
+            for j in range(i + 1, m):
+                v = nodes[j]
+                if (u == idx1 and v == idx2) or (u == idx2 and v == idx1):
+                    continue
+                sim = sum(map(mul, vu, unit_vecs[v]))
+                if sim >= threshold:
+                    w = max(0.0, 1.0 - sim)
+                    adj[u].append((w, v))
+                    adj[v].append((w, u))
+        return adj
+
     def find_transition_prompts(self, uuid_1: str, uuid_2: str) -> list:
         if not self._ready:
             self.preprocess()
@@ -296,53 +298,28 @@ class RecommenderSystem:
         v1 = unit_vecs[idx1]
         v2 = unit_vecs[idx2]
 
-        words = self._extract_words(p1) | self._extract_words(p2)
-        pool = set()
-        for w in words:
-            pool.update(self._word_to_idxs.get(w, ()))
-        for _sim, nbr in self._knn[idx1]:
-            if self._ids[nbr] in self._prompts:
-                pool.add(nbr)
-        for _sim, nbr in self._knn[idx2]:
-            if self._ids[nbr] in self._prompts:
-                pool.add(nbr)
-        pool.discard(idx1)
-        pool.discard(idx2)
-
-        if not pool:
-            return [p1, p2]
-
         scored_pool = []
-        for c in pool:
+        for c in self._prompt_idxs:
+            if c == idx1 or c == idx2:
+                continue
             vc = unit_vecs[c]
             s1 = sum(map(mul, v1, vc))
             s2 = sum(map(mul, v2, vc))
             scored_pool.append((s1 + s2, c))
 
-        top_cands = [c for _score, c in heapq.nlargest(200, scored_pool)]
+        if not scored_pool:
+            return [p1, p2]
+
+        top_cands = [c for _score, c in heapq.nlargest(120, scored_pool)]
         nodes = [idx1, idx2] + top_cands
 
-        adj = defaultdict(list)
-        m = len(nodes)
-        for i in range(m):
-            u = nodes[i]
-            vu = unit_vecs[u]
-            nbrs = []
-            for j in range(m):
-                if i == j:
-                    continue
-                v = nodes[j]
-                if (u == idx1 and v == idx2) or (u == idx2 and v == idx1):
-                    continue
-                sim = sum(map(mul, vu, unit_vecs[v]))
-                if sim >= 0.45:
-                    nbrs.append((sim, v))
-            for sim, v in heapq.nlargest(15, nbrs):
-                w = max(0.0, 1.0 - sim)
-                adj[u].append((w, v))
-                adj[v].append((w, u))
+        path = []
+        for threshold in (0.55, 0.45):
+            adj = self._build_transition_graph(nodes, idx1, idx2, threshold)
+            path = self._dijkstra(idx1, idx2, adj)
+            if path:
+                break
 
-        path = self._dijkstra(idx1, idx2, adj)
         if not path:
             return [p1, p2]
 
