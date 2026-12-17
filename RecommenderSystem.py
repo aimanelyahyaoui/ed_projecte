@@ -315,11 +315,11 @@ class RecommenderSystem:
             return [p1, p2]
 
         selected = set()
-        for _s, c in heapq.nlargest(80, by_s1):
+        for _s, c in heapq.nlargest(150, by_s1):
             selected.add(c)
-        for _s, c in heapq.nlargest(80, by_s2):
+        for _s, c in heapq.nlargest(150, by_s2):
             selected.add(c)
-        for _s, c in heapq.nlargest(80, by_sum):
+        for _s, c in heapq.nlargest(150, by_sum):
             selected.add(c)
 
         nodes = [idx1, idx2] + list(selected)
