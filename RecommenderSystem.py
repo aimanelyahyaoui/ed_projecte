@@ -6,10 +6,20 @@ import math
 from operator import mul
 import os
 import random
+import re
 
 
 _EMPTY = "None"
 _PRECOMPUTED_K = 20
+_WORD_RE = re.compile(r"\b[a-z]+\b")
+_STOP_WORDS = {
+    "the", "a", "an", "and", "or", "but", "in", "on", "at", "to", "for", "of",
+    "by", "with", "is", "are", "was", "were", "be", "been", "being", "have",
+    "has", "had", "do", "does", "did", "will", "would", "should", "could",
+    "may", "might", "must", "can", "that", "this", "it", "as", "from", "up",
+    "about", "out", "if", "so", "than", "no", "not", "only", "own", "such",
+    "too", "very", "just",
+}
 
 
 class Gallery:
@@ -49,8 +59,12 @@ class RecommenderSystem:
         self._buckets = []
         self._knn = []
         self._prompts = {}
-        self._prompt_idxs = []
+        self._word_to_idxs = {}
         self._ready = False
+
+    @staticmethod
+    def _extract_words(prompt: str) -> set:
+        return {w for w in _WORD_RE.findall(prompt.lower()) if w not in _STOP_WORDS}
 
     def preprocess(self):
         self._prompts = {}
@@ -80,11 +94,13 @@ class RecommenderSystem:
             self._id_to_idx[vec_id] = idx
             self._unit_vectors.append(tuple(x * inv for x in emb))
 
-        self._prompt_idxs = [
-            self._id_to_idx[stem]
-            for stem in self._prompts
-            if stem in self._id_to_idx
-        ]
+        word_index = defaultdict(list)
+        for stem, prompt in self._prompts.items():
+            idx = self._id_to_idx.get(stem)
+            if idx is not None:
+                for word in self._extract_words(prompt):
+                    word_index[word].append(idx)
+        self._word_to_idxs = dict(word_index)
 
         n = len(self._unit_vectors)
         if n == 0:
@@ -298,17 +314,22 @@ class RecommenderSystem:
         v1 = unit_vecs[idx1]
         v2 = unit_vecs[idx2]
 
+        words = self._extract_words(p1) | self._extract_words(p2)
+        pool = set()
+        for w in words:
+            pool.update(self._word_to_idxs.get(w, ()))
+        pool.discard(idx1)
+        pool.discard(idx2)
+
+        if not pool:
+            return [p1, p2]
+
         scored_pool = []
-        for c in self._prompt_idxs:
-            if c == idx1 or c == idx2:
-                continue
+        for c in pool:
             vc = unit_vecs[c]
             s1 = sum(map(mul, v1, vc))
             s2 = sum(map(mul, v2, vc))
             scored_pool.append((s1 + s2, c))
-
-        if not scored_pool:
-            return [p1, p2]
 
         top_cands = [c for _score, c in heapq.nlargest(120, scored_pool)]
         nodes = [idx1, idx2] + top_cands
