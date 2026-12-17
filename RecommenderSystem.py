@@ -211,8 +211,68 @@ class RecommenderSystem:
         gallery.images = self._query_ivf(q_idx, k)
         return gallery
 
+    def _get_prompt(self, uid: str):
+        if self.image_data is not None:
+            p = self.image_data.get_prompt(uid)
+            if p is not None and p != _EMPTY:
+                return p
+            fn = self.image_data.get_filename(uid)
+            if fn:
+                stem = os.path.splitext(os.path.basename(fn))[0]
+                if stem in self._prompts:
+                    return self._prompts[stem]
+        return self._prompts.get(uid)
+    
     def find_transition_prompts(self, uuid_1: str, uuid_2: str) -> list:
-        return []
+        if not self._ready:
+            self.preprocess()
+
+        p1 = self._get_prompt(uuid_1)
+        p2 = self._get_prompt(uuid_2)
+
+        if p1 is None and p2 is None:
+            return []
+        if p1 is None:
+            return [p2]
+        if p2 is None:
+            return [p1]
+        if uuid_1 == uuid_2 or p1 == p2:
+            return [p1]
+
+        idx1 = self._id_to_idx.get(uuid_1)
+        idx2 = self._id_to_idx.get(uuid_2)
+        if idx1 is None or idx2 is None:
+            return [p1, p2]
+
+        queue = [(0.0, idx1, [idx1])]
+        visited = {idx1: 0.0}
+        best_path = None
+
+        while queue:
+            cost, curr, path = heapq.heappop(queue)
+            if curr == idx2:
+                best_path = path
+                break
+            if len(path) > 6:
+                continue
+            for sim, nxt in self._knn[curr][:6]:
+                step = max(0.0, 1.0 - sim)
+                new_cost = cost + step
+                if new_cost < visited.get(nxt, float("inf")):
+                    visited[nxt] = new_cost
+                    heapq.heappush(queue, (new_cost, nxt, path + [nxt]))
+
+        prompts = [p1]
+        if best_path:
+            for idx in best_path[1:-1]:
+                pr = self._get_prompt(self._ids[idx])
+                if pr and pr != prompts[-1]:
+                    prompts.append(pr)
+        if p2 != prompts[-1]:
+            prompts.append(p2)
+
+        return prompts
+
 
     def __len__(self):
         return len(self.vectors)
