@@ -1,3 +1,4 @@
+from collections import defaultdict
 from datetime import datetime
 import heapq
 import json
@@ -48,6 +49,7 @@ class RecommenderSystem:
         self._buckets = []
         self._knn = []
         self._prompts = {}
+        self._prompt_idxs = []
         self._ready = False
 
     def preprocess(self):
@@ -77,6 +79,12 @@ class RecommenderSystem:
             self._ids.append(vec_id)
             self._id_to_idx[vec_id] = idx
             self._unit_vectors.append(tuple(x * inv for x in emb))
+
+        self._prompt_idxs = [
+            self._id_to_idx[stem]
+            for stem in self._prompts
+            if stem in self._id_to_idx
+        ]
 
         n = len(self._unit_vectors)
         if n == 0:
@@ -212,6 +220,9 @@ class RecommenderSystem:
         return gallery
 
     def _get_prompt(self, uid: str):
+        prompt = self._prompts.get(uid)
+        if prompt is not None:
+            return prompt
         if self.image_data is not None:
             p = self.image_data.get_prompt(uid)
             if p is not None and p != _EMPTY:
@@ -219,10 +230,49 @@ class RecommenderSystem:
             fn = self.image_data.get_filename(uid)
             if fn:
                 stem = os.path.splitext(os.path.basename(fn))[0]
-                if stem in self._prompts:
-                    return self._prompts[stem]
-        return self._prompts.get(uid)
-    
+                return self._prompts.get(stem)
+        return None
+
+    def _dijkstra(self, start: int, goal: int, adj: dict) -> list:
+        dist = {start: 0.0}
+        parent = {}
+        heap = [(0.0, start)]
+        while heap:
+            cost, curr = heapq.heappop(heap)
+            if curr == goal:
+                path = [goal]
+                while path[-1] != start:
+                    path.append(parent[path[-1]])
+                path.reverse()
+                return path
+            if cost > dist.get(curr, float("inf")):
+                continue
+            for weight, nxt in adj.get(curr, ()):
+                new_cost = cost + weight
+                if new_cost < dist.get(nxt, float("inf")):
+                    dist[nxt] = new_cost
+                    parent[nxt] = curr
+                    heapq.heappush(heap, (new_cost, nxt))
+        return []
+
+    def _build_transition_graph(self, nodes: list, idx1: int, idx2: int, threshold: float) -> dict:
+        unit_vecs = self._unit_vectors
+        adj = defaultdict(list)
+        m = len(nodes)
+        for i in range(m):
+            u = nodes[i]
+            vu = unit_vecs[u]
+            for j in range(i + 1, m):
+                v = nodes[j]
+                if (u == idx1 and v == idx2) or (u == idx2 and v == idx1):
+                    continue
+                sim = sum(map(mul, vu, unit_vecs[v]))
+                if sim >= threshold:
+                    w = max(0.0, 1.0 - sim)
+                    adj[u].append((w, v))
+                    adj[v].append((w, u))
+        return adj
+
     def find_transition_prompts(self, uuid_1: str, uuid_2: str) -> list:
         if not self._ready:
             self.preprocess()
@@ -244,35 +294,54 @@ class RecommenderSystem:
         if idx1 is None or idx2 is None:
             return [p1, p2]
 
-        queue = [(0.0, idx1, [idx1])]
-        visited = {idx1: 0.0}
-        best_path = None
+        unit_vecs = self._unit_vectors
+        v1 = unit_vecs[idx1]
+        v2 = unit_vecs[idx2]
 
-        while queue:
-            cost, curr, path = heapq.heappop(queue)
-            if curr == idx2:
-                best_path = path
-                break
-            if len(path) > 6:
+        by_s1 = []
+        by_s2 = []
+        by_sum = []
+        for c in self._prompt_idxs:
+            if c == idx1 or c == idx2:
                 continue
-            for sim, nxt in self._knn[curr][:6]:
-                step = max(0.0, 1.0 - sim)
-                new_cost = cost + step
-                if new_cost < visited.get(nxt, float("inf")):
-                    visited[nxt] = new_cost
-                    heapq.heappush(queue, (new_cost, nxt, path + [nxt]))
+            vc = unit_vecs[c]
+            s1 = sum(map(mul, v1, vc))
+            s2 = sum(map(mul, v2, vc))
+            by_s1.append((s1, c))
+            by_s2.append((s2, c))
+            by_sum.append((s1 + s2, c))
+
+        if not by_sum:
+            return [p1, p2]
+
+        selected = set()
+        for _s, c in heapq.nlargest(80, by_s1):
+            selected.add(c)
+        for _s, c in heapq.nlargest(80, by_s2):
+            selected.add(c)
+        for _s, c in heapq.nlargest(80, by_sum):
+            selected.add(c)
+
+        nodes = [idx1, idx2] + list(selected)
+
+        path = []
+        for threshold in (0.70, 0.65):
+            adj = self._build_transition_graph(nodes, idx1, idx2, threshold)
+            path = self._dijkstra(idx1, idx2, adj)
+            if path:
+                break
+
+        if not path:
+            return [p1, p2]
 
         prompts = [p1]
-        if best_path:
-            for idx in best_path[1:-1]:
-                pr = self._get_prompt(self._ids[idx])
-                if pr and pr != prompts[-1]:
-                    prompts.append(pr)
+        for idx in path[1:-1]:
+            pr = self._prompts.get(self._ids[idx])
+            if pr and pr != prompts[-1]:
+                prompts.append(pr)
         if p2 != prompts[-1]:
             prompts.append(p2)
-
         return prompts
-
 
     def __len__(self):
         return len(self.vectors)
