@@ -1,4 +1,3 @@
-from collections import defaultdict
 from datetime import datetime
 import heapq
 import json
@@ -233,10 +232,12 @@ class RecommenderSystem:
                 return self._prompts.get(stem)
         return None
 
-    def _dijkstra(self, start: int, goal: int, adj: dict) -> list:
+    def _lazy_dijkstra(self, start: int, goal: int, nodes: list, threshold: float) -> list:
+        unit_vecs = self._unit_vectors
         dist = {start: 0.0}
         parent = {}
         heap = [(0.0, start)]
+        settled = set()
         while heap:
             cost, curr = heapq.heappop(heap)
             if curr == goal:
@@ -245,33 +246,23 @@ class RecommenderSystem:
                     path.append(parent[path[-1]])
                 path.reverse()
                 return path
-            if cost > dist.get(curr, float("inf")):
+            if curr in settled:
                 continue
-            for weight, nxt in adj.get(curr, ()):
-                new_cost = cost + weight
-                if new_cost < dist.get(nxt, float("inf")):
-                    dist[nxt] = new_cost
-                    parent[nxt] = curr
-                    heapq.heappush(heap, (new_cost, nxt))
-        return []
-
-    def _build_transition_graph(self, nodes: list, idx1: int, idx2: int, threshold: float) -> dict:
-        unit_vecs = self._unit_vectors
-        adj = defaultdict(list)
-        m = len(nodes)
-        for i in range(m):
-            u = nodes[i]
-            vu = unit_vecs[u]
-            for j in range(i + 1, m):
-                v = nodes[j]
-                if (u == idx1 and v == idx2) or (u == idx2 and v == idx1):
+            settled.add(curr)
+            vc = unit_vecs[curr]
+            for nxt in nodes:
+                if nxt == curr or nxt in settled:
                     continue
-                sim = sum(map(mul, vu, unit_vecs[v]))
+                if (curr == start and nxt == goal) or (curr == goal and nxt == start):
+                    continue
+                sim = sum(map(mul, vc, unit_vecs[nxt]))
                 if sim >= threshold:
-                    w = max(0.0, 1.0 - sim)
-                    adj[u].append((w, v))
-                    adj[v].append((w, u))
-        return adj
+                    new_cost = cost + max(0.0, 1.0 - sim)
+                    if new_cost < dist.get(nxt, float("inf")):
+                        dist[nxt] = new_cost
+                        parent[nxt] = curr
+                        heapq.heappush(heap, (new_cost, nxt))
+        return []
 
     def find_transition_prompts(self, uuid_1: str, uuid_2: str) -> list:
         if not self._ready:
@@ -326,8 +317,7 @@ class RecommenderSystem:
 
         path = []
         for threshold in (0.70, 0.65):
-            adj = self._build_transition_graph(nodes, idx1, idx2, threshold)
-            path = self._dijkstra(idx1, idx2, adj)
+            path = self._lazy_dijkstra(idx1, idx2, nodes, threshold)
             if path:
                 break
 
