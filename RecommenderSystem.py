@@ -8,6 +8,7 @@ import random
 
 
 _EMPTY = "None"
+_PRECOMPUTED_K = 20
 
 
 class Gallery:
@@ -45,6 +46,7 @@ class RecommenderSystem:
         self._unit_vectors = []
         self._centroids = []
         self._buckets = []
+        self._knn = []
         self._prompts = {}
         self._ready = False
 
@@ -80,23 +82,33 @@ class RecommenderSystem:
         if n == 0:
             self._centroids = []
             self._buckets = []
+            self._knn = []
             self._ready = True
             return
+
+        unit_vecs = self._unit_vectors
+        knn_k = min(_PRECOMPUTED_K, n - 1)
 
         if n <= 256:
-            self._centroids = [self._unit_vectors[0]]
+            self._centroids = [unit_vecs[0]]
             self._buckets = [list(range(n))]
+            self._knn = []
+            for i in range(n):
+                qv = unit_vecs[i]
+                scored = [(sum(map(mul, qv, unit_vecs[j])), j) for j in range(n) if j != i]
+                self._knn.append(heapq.nlargest(knn_k, scored))
             self._ready = True
             return
 
-        dim = len(self._unit_vectors[0])
-        num_clusters = min(100, max(16, int(math.sqrt(n))))
+        dim = len(unit_vecs[0])
+        num_clusters = min(200, max(16, int(math.sqrt(n) * 2)))
+        n_probe = min(10, num_clusters)
         rng = random.Random(42)
-        centroids = rng.sample(self._unit_vectors, num_clusters)
+        centroids = rng.sample(unit_vecs, num_clusters)
 
         counts = [0] * num_clusters
         sums = [[0.0] * dim for _ in range(num_clusters)]
-        for uv in self._unit_vectors:
+        for uv in unit_vecs:
             best_c = 0
             best_sim = -2.0
             for c_idx, cv in enumerate(centroids):
@@ -123,18 +135,26 @@ class RecommenderSystem:
                 refined.append(centroids[c_idx])
 
         buckets = [[] for _ in range(num_clusters)]
-        for idx, uv in enumerate(self._unit_vectors):
-            best_c = 0
-            best_sim = -2.0
-            for c_idx, cv in enumerate(refined):
-                sim = sum(map(mul, uv, cv))
-                if sim > best_sim:
-                    best_sim = sim
-                    best_c = c_idx
-            buckets[best_c].append(idx)
+        top_clusters_by_img = []
+        for idx, uv in enumerate(unit_vecs):
+            c_scores = [(sum(map(mul, uv, cv)), c_idx) for c_idx, cv in enumerate(refined)]
+            best_clusters = heapq.nlargest(n_probe, c_scores)
+            buckets[best_clusters[0][1]].append(idx)
+            top_clusters_by_img.append([c_idx for _sim, c_idx in best_clusters])
 
         self._centroids = refined
         self._buckets = buckets
+
+        knn = []
+        for i in range(n):
+            qv = unit_vecs[i]
+            candidates = [idx for c_idx in top_clusters_by_img[i] for idx in buckets[c_idx]]
+            if len(candidates) <= knn_k:
+                candidates = range(n)
+            scored = [(sum(map(mul, qv, unit_vecs[j])), j) for j in candidates if j != i]
+            knn.append(heapq.nlargest(knn_k, scored))
+
+        self._knn = knn
         self._ready = True
 
     @staticmethod
@@ -148,22 +168,13 @@ class RecommenderSystem:
             return 0.0
         return dot / (norm_a * norm_b)
 
-    def find_similar_images(self, query_uuid: str, k: int = 10) -> Gallery:
-        gallery = Gallery()
-        if k <= 0:
-            return gallery
-        if not self._ready:
-            self.preprocess()
-        q_idx = self._id_to_idx.get(query_uuid)
-        if q_idx is None:
-            return gallery
-
+    def _query_ivf(self, q_idx: int, k: int) -> list:
         q_vec = self._unit_vectors[q_idx]
         num_clusters = len(self._centroids)
         if num_clusters <= 1:
             candidates = self._buckets[0] if self._buckets else ()
         else:
-            n_probe = min(12, num_clusters)
+            n_probe = min(10, num_clusters)
             if k > 50:
                 extra = (k * num_clusters) // max(1, len(self._ids))
                 n_probe = min(num_clusters, n_probe + extra)
@@ -177,14 +188,27 @@ class RecommenderSystem:
                 candidates = range(len(self._ids))
 
         unit_vecs = self._unit_vectors
-        ids = self._ids
         scored = [
-            (sum(map(mul, q_vec, unit_vecs[idx])), ids[idx])
+            (sum(map(mul, q_vec, unit_vecs[idx])), idx)
             for idx in candidates
             if idx != q_idx
         ]
         top_k = heapq.nlargest(k, scored)
-        gallery.images = [vec_id for _sim, vec_id in top_k]
+        return [self._ids[idx] for _sim, idx in top_k]
+
+    def find_similar_images(self, query_uuid: str, k: int = 10) -> Gallery:
+        gallery = Gallery()
+        if k <= 0:
+            return gallery
+        if not self._ready:
+            self.preprocess()
+        q_idx = self._id_to_idx.get(query_uuid)
+        if q_idx is None:
+            return gallery
+        if k <= len(self._knn[q_idx]):
+            gallery.images = [self._ids[idx] for _sim, idx in self._knn[q_idx][:k]]
+            return gallery
+        gallery.images = self._query_ivf(q_idx, k)
         return gallery
 
     def find_transition_prompts(self, uuid_1: str, uuid_2: str) -> list:
